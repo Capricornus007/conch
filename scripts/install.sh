@@ -483,7 +483,7 @@ while [ $# -gt 0 ]; do
             echo "  --version VERSION  Pin GitHub release (for example v1.0.9)"
             echo "  --no-start         Install but don't start"
             echo "  --uninstall        Remove one selected installation mode"
-            echo "  --mode MODE        user (default for new installs) or system (machine-wide systemd)"
+            echo "  --mode MODE        system (OpenRC on Linux; runit on Termux)"
             echo "  -y, --yes          Skip prompts, use defaults"
             exit 0
             ;;
@@ -566,15 +566,18 @@ select_install_mode() {
     SELECTED_MODE="user"
 }
 
+if [ "$PLATFORM" = "linux" ]; then
+    # OpenRC 版：Linux 一律裝成系統服務，不需要 systemd／user systemd。
+    MODE="system"
+fi
 if [ "$PLATFORM" = "termux" ]; then
     MODE="user"
 elif [ -z "$MODE" ]; then
     system_present=false
     user_present=false
-    { [ -f /etc/systemd/system/conch.service ] ||
+    { [ -f /etc/init.d/conch ] ||
       [ -f /usr/local/bin/conch ] || [ -d /etc/conch ]; } && system_present=true
-    { [ -f "${HOME}/.config/systemd/user/conch.service" ] ||
-      [ -f "${HOME}/.local/bin/conch" ] || [ -d "${HOME}/.config/conch" ]; } && user_present=true
+    user_present=false
     has_custom_prefix=false
     custom_prefix_exists=false
     [ -n "$INSTALL_PREFIX" ] && has_custom_prefix=true
@@ -635,10 +638,9 @@ done
 SYSTEM_MODE_PRESENT=false
 USER_MODE_PRESENT=false
 if [ "$PLATFORM" = "linux" ]; then
-    { [ -f /etc/systemd/system/conch.service ] ||
+    { [ -f /etc/init.d/conch ] ||
       [ -f /usr/local/bin/conch ] || [ -d /etc/conch ]; } && SYSTEM_MODE_PRESENT=true
-    { [ -f "${HOME}/.config/systemd/user/conch.service" ] ||
-      [ -f "${HOME}/.local/bin/conch" ] || [ -d "${HOME}/.config/conch" ]; } && USER_MODE_PRESENT=true
+    USER_MODE_PRESENT=false
     if ! $DO_UNINSTALL && [ "$MODE" = "user" ] && $SYSTEM_MODE_PRESENT; then
         die "A system-mode Conch installation exists. Refusing an implicit migration; uninstall it with --uninstall --mode system first."
     fi
@@ -736,19 +738,10 @@ if ! $DO_UNINSTALL; then
 fi
 
 # --- Dependency checks ---
-if [ "$PLATFORM" = "linux" ] && ! command -v systemctl &>/dev/null; then
-    die "systemd required but not found. This script supports systemd-based Linux distributions."
+if [ "$PLATFORM" = "linux" ] && ! { command -v rc-service >/dev/null 2>&1 || [ -x /sbin/rc-service ]; }; then
+    die "OpenRC required but not found (no systemd). Install OpenRC on this machine."
 fi
-USER_SYSTEMD_AVAILABLE=true
-if [ "$PLATFORM" = "linux" ] && [ "$MODE" = "user" ] &&
-   ! systemctl --user show-environment >/dev/null 2>&1; then
-    if $DO_UNINSTALL; then
-        USER_SYSTEMD_AVAILABLE=false
-        warn "The systemd user manager is unavailable; removing the unit and files without contacting it."
-    else
-        die "The systemd user manager is unavailable. Run from a normal login session with user systemd support."
-    fi
-fi
+USER_SYSTEMD_AVAILABLE=false
 if [ "$PLATFORM" = "termux" ] && ! command -v sv &>/dev/null; then
     die "termux-services required. Run: pkg install termux-services"
 fi
@@ -769,30 +762,13 @@ if $DO_UNINSTALL; then
         }
     fi
 
-    if [ "$PLATFORM" = "linux" ] && [ "$MODE" = "system" ] &&
-       [ -f /etc/systemd/system/conch.service ]; then
+    if [ "$PLATFORM" = "linux" ] && [ -f /etc/init.d/conch ]; then
         FOUND=true
-        info "Stopping and removing systemd service..."
-        systemctl stop conch 2>/dev/null || true
-        systemctl disable conch 2>/dev/null || true
-        rm -f /etc/systemd/system/conch.service
-        systemctl daemon-reload
-        ok "systemd service removed"
-    fi
-
-    if [ "$PLATFORM" = "linux" ] && [ "$MODE" = "user" ] &&
-       [ -f "${HOME}/.config/systemd/user/conch.service" ]; then
-        FOUND=true
-        info "Stopping and removing systemd user service..."
-        if $USER_SYSTEMD_AVAILABLE; then
-            systemctl --user stop conch 2>/dev/null || true
-            systemctl --user disable conch 2>/dev/null || true
-        fi
-        rm -f "${HOME}/.config/systemd/user/conch.service"
-        if $USER_SYSTEMD_AVAILABLE; then
-            systemctl --user daemon-reload
-        fi
-        ok "systemd user service removed"
+        info "Stopping and removing OpenRC service..."
+        rc-service conch stop 2>/dev/null || true
+        rc-update del conch default 2>/dev/null || true
+        rm -f /etc/init.d/conch /etc/conf.d/conch
+        ok "OpenRC service removed"
     fi
 
     if [ "$PLATFORM" = "termux" ]; then
@@ -847,12 +823,7 @@ SERVICE_WAS_ACTIVE=false
 EXISTING_CONFIG_SHA256=""
 [ -f "$BIN_PATH" ] && EXISTING=true
 [ -d "$CFG_DIR" ] && EXISTING=true
-if [ "$PLATFORM" = "linux" ] && [ "$MODE" = "system" ] &&
-   [ -f /etc/systemd/system/conch.service ]; then
-    EXISTING=true
-fi
-if [ "$PLATFORM" = "linux" ] && [ "$MODE" = "user" ] &&
-   [ -f "${HOME}/.config/systemd/user/conch.service" ]; then
+if [ "$PLATFORM" = "linux" ] && [ -f /etc/init.d/conch ]; then
     EXISTING=true
 fi
 [ "$PLATFORM" = "termux" ] && [ -d "$SVC_DIR" ] && EXISTING=true
@@ -879,12 +850,8 @@ if $EXISTING; then
             die "Existing API key contains unsupported characters and cannot be printed safely. Repair $ENV_FILE before upgrading."
         fi
     fi
-    if [ "$PLATFORM" = "linux" ] && [ "$MODE" = "user" ] &&
-       [ -f "${HOME}/.config/systemd/user/conch.service" ]; then
-        systemctl --user is-active --quiet conch 2>/dev/null && SERVICE_WAS_ACTIVE=true
-    elif [ "$PLATFORM" = "linux" ] && [ "$MODE" = "system" ] &&
-         [ -f /etc/systemd/system/conch.service ]; then
-        systemctl is-active --quiet conch 2>/dev/null && SERVICE_WAS_ACTIVE=true
+    if [ "$PLATFORM" = "linux" ] && [ -f /etc/init.d/conch ]; then
+        rc-service conch status >/dev/null 2>&1 && SERVICE_WAS_ACTIVE=true
     elif [ "$PLATFORM" = "termux" ] && [ -d "$SVC_DIR" ]; then
         sv status "$SVC_DIR" 2>/dev/null | grep -q '^run:' && SERVICE_WAS_ACTIVE=true
     fi
@@ -994,18 +961,9 @@ step $STEP $TOTAL_STEPS "Installing files..."
 
 # Delay the first upgrade side effect until both release binaries have been acquired and verified.
 if $EXISTING; then
-    if [ "$PLATFORM" = "linux" ] && [ "$MODE" = "user" ] &&
-       [ -f "${HOME}/.config/systemd/user/conch.service" ]; then
-        push_rollback "if $SERVICE_WAS_ACTIVE; then systemctl --user start conch 2>/dev/null || true; fi"
-        systemctl --user stop conch 2>/dev/null || die "Failed to stop existing user conch service"
-        systemctl --user is-active --quiet conch 2>/dev/null &&
-            die "Existing user conch service is still active"
-    elif [ "$PLATFORM" = "linux" ] && [ "$MODE" = "system" ] &&
-         [ -f /etc/systemd/system/conch.service ]; then
-        push_rollback "if $SERVICE_WAS_ACTIVE; then systemctl start conch 2>/dev/null || true; fi"
-        systemctl stop conch 2>/dev/null || die "Failed to stop existing conch service"
-        systemctl is-active --quiet conch 2>/dev/null &&
-            die "Existing conch service is still active"
+    if [ "$PLATFORM" = "linux" ] && [ -f /etc/init.d/conch ]; then
+        push_rollback "if $SERVICE_WAS_ACTIVE; then rc-service conch start 2>/dev/null || true; fi"
+        rc-service conch stop 2>/dev/null || die "Failed to stop existing conch service"
     elif [ "$PLATFORM" = "termux" ] && [ -d "$SVC_DIR" ]; then
         push_rollback "if $SERVICE_WAS_ACTIVE; then sv up '$SVC_DIR' 2>/dev/null || true; fi"
         sv stop "$SVC_DIR" >/dev/null 2>&1 ||
@@ -1040,11 +998,7 @@ MCP_EXISTED=false
 if $SERVER_EXISTED; then
     cp -f "$BIN_PATH" "$SERVER_BACKUP"
     if [ "$PLATFORM" = "linux" ]; then
-        if [ "$MODE" = "user" ]; then
-            push_rollback "systemctl --user stop conch 2>/dev/null || true; cp -f '$SERVER_BACKUP' '$BIN_PATH'; chmod 755 '$BIN_PATH'; systemctl --user daemon-reload"
-        else
-            push_rollback "systemctl stop conch 2>/dev/null || true; cp -f '$SERVER_BACKUP' '$BIN_PATH'; chmod 755 '$BIN_PATH'; systemctl daemon-reload"
-        fi
+        push_rollback "rc-service conch stop 2>/dev/null || true; cp -f '$SERVER_BACKUP' '$BIN_PATH'; chmod 755 '$BIN_PATH'"
     else
         push_rollback "sv stop '$SVC_DIR' 2>/dev/null || true; cp -f '$SERVER_BACKUP' '$BIN_PATH'; chmod 755 '$BIN_PATH'"
     fi
@@ -1122,69 +1076,44 @@ STEP=$((STEP + 1))
 step $STEP $TOTAL_STEPS "Registering service..."
 
 if [ "$PLATFORM" = "linux" ]; then
-    if [ "$MODE" = "user" ]; then
-        UNIT_FILE="${HOME}/.config/systemd/user/conch.service"
-        UNIT_WANTEDBY="default.target"
-        UNIT_DESC="Conch Shell Server (user)"
-        SVCCTL=(systemctl --user)
-        SVCCTL_DISPLAY="systemctl --user"
+    # OpenRC 版（無 systemd）：/etc/init.d/conch + /etc/conf.d/conch
+    SVCCTL_DISPLAY="rc-service"
+    INITD="/etc/init.d/conch"
+    CONFD="/etc/conf.d/conch"
+    mkdir -p /etc/init.d /etc/conf.d /var/log
+
+    INIT_EXISTED=false
+    INIT_WAS_ACTIVE=false
+    if [ -f "$INITD" ]; then
+        INIT_EXISTED=true
+        cp -f "$INITD" "$INITD.previous"
+        [ -f "$CONFD" ] && cp -f "$CONFD" "$CONFD.previous"
+        rc-service conch status >/dev/null 2>&1 && INIT_WAS_ACTIVE=true
+        rc-service conch stop >/dev/null 2>&1 || true
+    fi
+
+    cp -f "$ENV_FILE" "$CONFD"
+    chmod 600 "$CONFD"
+    cat > "$INITD" <<INITD_EOF
+#!/sbin/openrc-run
+description="Conch Shell Server"
+command="$BIN_PATH"
+command_background="yes"
+pidfile="/run/conch.pid"
+output_log="/var/log/conch.log"
+error_log="/var/log/conch.log"
+depend() {
+    need net
+}
+INITD_EOF
+    chmod 755 "$INITD"
+
+    if $INIT_EXISTED; then
+        push_rollback "rc-service conch stop 2>/dev/null || true; cp -f '$INITD.previous' '$INITD'; [ -f '$CONFD.previous' ] && cp -f '$CONFD.previous' '$CONFD'; if $INIT_WAS_ACTIVE; then rc-service conch start 2>/dev/null || true; fi"
     else
-        UNIT_FILE="/etc/systemd/system/conch.service"
-        UNIT_WANTEDBY="multi-user.target"
-        UNIT_DESC="Conch Shell Server"
-        SVCCTL=(systemctl)
-        SVCCTL_DISPLAY="systemctl"
+        push_rollback "rc-service conch stop 2>/dev/null || true; rm -f '$INITD' '$CONFD'"
     fi
-    mkdir -p "$(dirname "${UNIT_FILE}")"
-
-    # ExecStart is tokenized, so quote its path. EnvironmentFile consumes the
-    # remainder as one path and must stay unquoted. Escape percent specifiers in both.
-    systemd_escape_path() {
-        local escaped="$1"
-        escaped="${escaped//\\/\\\\}"
-        escaped="${escaped//\"/\\\"}"
-        escaped="${escaped//%/%%}"
-        printf '%s' "$escaped"
-    }
-    UNIT_BIN_PATH="$(systemd_escape_path "$BIN_PATH")"
-    UNIT_ENV_PATH="$(systemd_escape_path "$ENV_FILE")"
-
-    # Update the existing unit in place and retain a restorable registration.
-    UNIT_BACKUP="${UNIT_FILE}.previous"
-    UNIT_EXISTED=false
-    UNIT_WAS_ENABLED=false
-    if [ -f "${UNIT_FILE}" ]; then
-        UNIT_EXISTED=true
-        cp -f "${UNIT_FILE}" "$UNIT_BACKUP"
-        "${SVCCTL[@]}" is-enabled --quiet conch 2>/dev/null && UNIT_WAS_ENABLED=true
-        "${SVCCTL[@]}" stop conch 2>/dev/null || true
-    fi
-
-    cat > "${UNIT_FILE}" <<UNIT
-[Unit]
-Description=${UNIT_DESC}
-After=network.target
-
-[Service]
-Type=simple
-ExecStart="${UNIT_BIN_PATH}"
-EnvironmentFile=${UNIT_ENV_PATH}
-Restart=always
-RestartSec=5
-StandardOutput=journal
-StandardError=journal
-
-[Install]
-WantedBy=${UNIT_WANTEDBY}
-UNIT
-
-    if $UNIT_EXISTED; then
-        push_rollback "$SVCCTL_DISPLAY stop conch 2>/dev/null || true; cp -f '$UNIT_BACKUP' '$UNIT_FILE'; $SVCCTL_DISPLAY daemon-reload; if $UNIT_WAS_ENABLED; then $SVCCTL_DISPLAY enable conch 2>/dev/null || true; else $SVCCTL_DISPLAY disable conch 2>/dev/null || true; fi"
-    else
-        push_rollback "$SVCCTL_DISPLAY stop conch 2>/dev/null || true; $SVCCTL_DISPLAY disable conch 2>/dev/null || true; rm -f '$UNIT_FILE'; $SVCCTL_DISPLAY daemon-reload"
-    fi
-    "${SVCCTL[@]}" daemon-reload
-    ok "systemd unit created"
+    ok "OpenRC service created"
 
     ENABLE_BOOT=true
     DO_START=true
@@ -1196,22 +1125,16 @@ UNIT
     step $STEP $TOTAL_STEPS "Applying startup settings..."
 
     if $ENABLE_BOOT; then
-        "${SVCCTL[@]}" enable conch 2>/dev/null ||
-            die "Failed to enable $MODE-mode auto-start"
-        if [ "$MODE" = "user" ]; then
-            ok "Auto-start at user login: enabled"
-            info "For start before login, explicitly enable linger if appropriate: loginctl enable-linger $(id -un)"
-        else
-            ok "Auto-start on boot: enabled"
-        fi
+        rc-update add conch default >/dev/null 2>&1 || die "Failed to enable conch auto-start"
+        ok "Auto-start on boot: enabled"
     else
         ok "Auto-start: skipped"
     fi
 
     if $DO_START; then
-        "${SVCCTL[@]}" start conch 2>/dev/null || die "Failed to start service"
+        rc-service conch start 2>&1 || die "Failed to start service"
         sleep 2
-        if "${SVCCTL[@]}" is-active --quiet conch 2>/dev/null; then
+        if rc-service conch status >/dev/null 2>&1; then
             ok "Service started"
             if command -v curl &>/dev/null; then
                 health="$(curl -fsS --max-time 5 "http://localhost:${PORT}/health")" || die "Health check failed"
@@ -1224,10 +1147,10 @@ UNIT
                 ok "Health/version check passed"
             fi
         else
-            die "Service did not reach active state. Check: $SVCCTL_DISPLAY status conch"
+            die "Service did not reach active state. Check: rc-service conch status / tail -f /var/log/conch.log"
         fi
     else
-        info "Service installed but not started. Start with: $SVCCTL_DISPLAY start conch"
+        info "Service installed but not started. Start with: rc-service conch start"
     fi
 
 elif [ "$PLATFORM" = "termux" ]; then
@@ -1341,13 +1264,8 @@ printf "  %s%s%s%s\n" "$GREEN" "$UI_BL" "$done_bot" "$RESET"
 echo ""
 if [ "$PLATFORM" = "linux" ]; then
     echo "  ${CYAN}Manage:${RESET}"
-    if [ "$MODE" = "user" ]; then
-        echo "    systemctl --user {start,stop,restart,status} conch"
-        echo "    journalctl --user -u conch -f"
-    else
-        echo "    systemctl {start,stop,restart,status} conch"
-        echo "    journalctl -u conch -f"
-    fi
+    echo "    rc-service conch {start,stop,restart,status}"
+    echo "    tail -f /var/log/conch.log"
     echo "    Uninstall: $0 --uninstall --mode $MODE"
 elif [ "$PLATFORM" = "termux" ]; then
     echo "  ${CYAN}Manage:${RESET}"

@@ -12,7 +12,7 @@ A lightweight, zero-dependency shell execution server with SSE streaming and end
 - **Rate limiting** — per-IP token bucket (20 req/s sustained, burst 40)
 - **Single binary** — zero dependencies, statically linked, ~8 MiB
 - **Cross-platform** — Linux (arm64/amd64), Windows (amd64), Termux on Android
-- **Managed background service** — system or per-user systemd (Linux), runit (Termux), nssm or a per-user Scheduled Task (Windows)
+- **Managed background service** — OpenRC (Linux, no systemd), runit (Termux), nssm or a per-user Scheduled Task (Windows)
 - **MCP support** — separate `conch-mcp` binary bridges Claude Desktop (stdio/JSON-RPC) to a remote Conch server
 
 ## Installation
@@ -21,10 +21,10 @@ A normal install starts Conch automatically. Pass `--no-start` or `-NoStart` to 
 
 The installers auto-detect the platform, download pre-built binaries from GitHub Releases, verify every download against `checksums.txt`, and generate an API key for a new install. A new Linux or Windows installation defaults to least-privilege `user` mode. When exactly one existing mode is detected, rerunning without a mode automatically updates that same mode while preserving the API key, configuration, durable jobs, service identity, and rollback binaries; use `--version vX.Y.Z` / `-Version vX.Y.Z` to pin a release.
 
-Linux and Windows support two deliberately isolated modes:
+On this OpenRC fork, Linux always installs a machine-wide OpenRC service (`/etc/init.d/conch`, config in `/etc/conf.d/conch`), so root is required; use `rc-service conch {start,stop,status}` and `rc-update add conch default`. Windows keeps the two isolated modes:
 
-- `user` (default for a new installation): a systemd user service or Windows Scheduled Task owned by the current user; no administrator/root access is required. It starts at login. On Linux, starting before login requires the administrator to explicitly enable linger.
-- `system` (explicit): a machine-wide systemd or Windows service; administrator/root access is required.
+- `user` (default for a new installation): a per-user Scheduled Task owned by the current user; no administrator access is required. It starts at login.
+- `system` (explicit): a machine-wide Windows service; administrator access is required.
 - Updates automatically retain the one detected existing mode. An installer will not silently migrate between modes. If both modes exist or an existing custom prefix is ambiguous, specify the mode explicitly.
 
 ### Default per-user install
@@ -158,7 +158,7 @@ curl -s http://localhost:14216/health
 
 | Platform | Shell | Service manager | Process control |
 |----------|-------|-----------------|-----------------|
-| Linux | `/bin/sh` | systemd | dedicated process-group kill |
+| Linux | `/bin/sh` | OpenRC | dedicated process-group kill |
 | Termux | `/bin/sh` | runit | dedicated process-group kill |
 | Windows | non-interactive PowerShell (UTF-8) | nssm | Job Object with process-tree fallback |
 
